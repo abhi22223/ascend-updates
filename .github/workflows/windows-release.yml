@@ -1,0 +1,86 @@
+name: Build and publish Ascend update
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ascend-source.zip"
+      - ".github/workflows/windows-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ascend-windows-release
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out the public source package
+        uses: actions/checkout@v4
+
+      - name: Unpack source package
+        shell: pwsh
+        run: |
+          if (-not (Test-Path ascend-source.zip)) { throw "Upload ascend-source.zip to the repository first." }
+          Expand-Archive -Path ascend-source.zip -DestinationPath source -Force
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: false
+
+      - name: Install app and packaging dependencies
+        shell: pwsh
+        working-directory: source
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+          choco install innosetup --yes --no-progress
+
+      - name: Assign a unique four-part release version
+        id: version
+        shell: pwsh
+        run: |
+          $path = "source/ascend/build_info.py"
+          $source = Get-Content $path -Raw
+          $match = [regex]::Match($source, 'BUILD\s*=\s*"([0-9]+(?:\.[0-9]+){3})"')
+          if (-not $match.Success) { throw "Could not read the four-part BUILD version." }
+          $parts = $match.Groups[1].Value.Split('.')
+          $parts[3] = ([int]$parts[3] + [int]$env:GITHUB_RUN_NUMBER).ToString()
+          $version = $parts -join '.'
+          $source = [regex]::Replace($source, 'BUILD\s*=\s*"[0-9]+(?:\.[0-9]+){3}"', "BUILD = `"$version`"", 1)
+          Set-Content -Path $path -Value $source -NoNewline
+          "ASCEND_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Building Ascend $version"
+
+      - name: Build and self-check the Windows installer
+        shell: pwsh
+        working-directory: source
+        run: python tools/build_windows.py
+
+      - name: Sign the update manifest and installer digest
+        shell: pwsh
+        working-directory: source
+        env:
+          ASCEND_UPDATE_SIGNING_KEY: ${{ secrets.ASCEND_UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:ASCEND_UPDATE_SIGNING_KEY) { throw "Add the ASCEND_UPDATE_SIGNING_KEY repository secret before publishing releases." }
+          $installer = "dist/installer/Ascend-Setup-$env:ASCEND_RELEASE_VERSION.exe"
+          python tools/sign_update_manifest.py $installer --version $env:ASCEND_RELEASE_VERSION
+
+      - name: Publish the verified update
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Ascend ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            source/dist/installer/Ascend-Setup-${{ steps.version.outputs.version }}.exe
+            source/dist/installer/manifest.json
+            source/dist/installer/manifest.sig
